@@ -104,16 +104,21 @@ local State = {
 --   Workspace.Characters.Counter-Terrorists
 -- We find which folder contains the local player's character.
 -- ═══════════════════════════════════════════════════════
-local CharactersRoot = Workspace:FindFirstChild(Config.CharactersFolder)
+
+-- DO NOT cache at load time — folder only exists during a match
+local function getCharactersRoot()
+    return Workspace:FindFirstChild(Config.CharactersFolder)
+end
 
 local function getLocalTeamFolder()
-    if not CharactersRoot then return nil end
+    local root = getCharactersRoot()
+    if not root then return nil end
     local char = LocalPlayer.Character
     if not char then return nil end
     local charName = char.Name
 
     for _, folderName in ipairs(Config.TeamFolders) do
-        local folder = CharactersRoot:FindFirstChild(folderName)
+        local folder = root:FindFirstChild(folderName)
         if folder then
             -- Characters in these folders are named after the player
             -- or share the same name as the workspace character
@@ -139,10 +144,11 @@ local function getEnemyFolder()
 end
 
 local function isEnemy(characterModel)
-    if not CharactersRoot then return false end
+    local root = getCharactersRoot()
+    if not root then return false end
     local enemyFolderName = getEnemyFolder()
     if not enemyFolderName then return true end -- can't determine = treat as enemy
-    local enemyFolder = CharactersRoot:FindFirstChild(enemyFolderName)
+    local enemyFolder = root:FindFirstChild(enemyFolderName)
     if not enemyFolder then return false end
 
     -- Check if this character model's name matches anyone in the enemy folder
@@ -155,10 +161,11 @@ local function isEnemy(characterModel)
 end
 
 local function isTeammate(characterModel)
-    if not CharactersRoot then return false end
+    local root = getCharactersRoot()
+    if not root then return false end
     local myTeam = getLocalTeamFolder()
     if not myTeam then return false end
-    local myFolder = CharactersRoot:FindFirstChild(myTeam)
+    local myFolder = root:FindFirstChild(myTeam)
     if not myFolder then return false end
 
     for _, child in ipairs(myFolder:GetChildren()) do
@@ -247,13 +254,14 @@ end
 
 local function getAllEnemyCharacters()
     local enemies = {}
-    if not CharactersRoot then return enemies end
+    local root = getCharactersRoot()
+    if not root then return enemies end
 
     local enemyFolderName = getEnemyFolder()
     if not enemyFolderName then
         -- Can't determine team, treat all non-local as enemies
         for _, folderName in ipairs(Config.TeamFolders) do
-            local folder = CharactersRoot:FindFirstChild(folderName)
+            local folder = root:FindFirstChild(folderName)
             if folder then
                 for _, child in ipairs(folder:GetChildren()) do
                     if child:IsA("Model") and child.Name ~= LocalPlayer.Name then
@@ -265,7 +273,7 @@ local function getAllEnemyCharacters()
         return enemies
     end
 
-    local enemyFolder = CharactersRoot:FindFirstChild(enemyFolderName)
+    local enemyFolder = root:FindFirstChild(enemyFolderName)
     if enemyFolder then
         for _, child in ipairs(enemyFolder:GetChildren()) do
             if child:IsA("Model") then
@@ -346,9 +354,10 @@ local function updateESP()
 
     -- Collect all characters from both team folders
     local allCharacters = {}
-    if CharactersRoot then
+    local root = getCharactersRoot()
+    if root then
         for _, folderName in ipairs(Config.TeamFolders) do
-            local folder = CharactersRoot:FindFirstChild(folderName)
+            local folder = root:FindFirstChild(folderName)
             if folder then
                 for _, child in ipairs(folder:GetChildren()) do
                     if child:IsA("Model") then
@@ -499,60 +508,69 @@ end
 -- If it uses a custom raycast, this hook won't catch it
 -- and you'd need to hook the specific module instead.
 -- ═══════════════════════════════════════════════════════
-local OriginalRaycast = nil
+local OriginalNamecall = nil
 
 local function hookRaycast()
     if State.RaycastHooked then return end
 
-    local mt = getrawmetatable(Workspace)
-    if not mt then
-        warn("[BloxStrike] Can't get rawmetatable — silent aim unavailable on this executor")
+    -- Check executor capabilities first
+    if not getrawmetatable or not newcclosure or not getnamecallmethod then
+        warn("[BloxStrike] Executor missing getrawmetatable/newcclosure/getnamecallmethod — silent aim unavailable")
         return
     end
 
-    local oldNamecall = mt.__namecall
+    local mt = getrawmetatable(Workspace)
+    if not mt then
+        warn("[BloxStrike] Can't get rawmetatable — silent aim unavailable")
+        return
+    end
+
+    OriginalNamecall = mt.__namecall
     local setreadonly_fn = setreadonly or make_writeable or function() end
 
     setreadonly_fn(mt, false)
 
     mt.__namecall = newcclosure(function(self, ...)
-        local method = getnamecallmethod()
-
-        if method == "Raycast" and self == Workspace and State.SilentAim then
-            local args = { ... }
-            local origin = args[1]
-            local direction = args[2]
-            local params = args[3]
-
-            -- Only hook rays that originate near the camera (combat rays)
-            if typeof(origin) == "Vector3" then
-                local camPos = Camera.CFrame.Position
-                local dist = (origin - camPos).Magnitude
-
-                if dist < 10 then -- likely a combat ray from camera
-                    local target = getClosestEnemyToScreen(
-                        Config.SilentAimFOV,
-                        State.SilentAimTarget == "Head" and Config.HeadPart or Config.TorsoPart
-                    )
-
-                    if target and target.part then
-                        local newDir = (target.part.Position - origin).Unit * direction.Magnitude
-                        return oldNamecall(self, origin, newDir, params)
-                    end
-                end
-            end
+        -- Always pass through if not a Raycast on Workspace with SilentAim on
+        local ok, method = pcall(getnamecallmethod)
+        if not ok or method ~= "Raycast" or self ~= Workspace or not State.SilentAim then
+            return OriginalNamecall(self, ...)
         end
 
-        return oldNamecall(self, ...)
+        -- It's a Raycast call and silent aim is on — try to redirect
+        local args = { ... }
+        local origin = args[1]
+        local direction = args[2]
+        local params = args[3]
+
+        -- Validate types before doing anything
+        if typeof(origin) ~= "Vector3" or typeof(direction) ~= "Vector3" then
+            return OriginalNamecall(self, ...)
+        end
+
+        -- Only hook rays near the camera (combat rays, not movement/physics)
+        local camDist = (origin - Camera.CFrame.Position).Magnitude
+        if camDist > 10 then
+            return OriginalNamecall(self, ...)
+        end
+
+        -- Find closest enemy — wrapped in pcall so errors never break shooting
+        local succ, target = pcall(getClosestEnemyToScreen,
+            Config.SilentAimFOV,
+            State.SilentAimTarget == "Head" and Config.HeadPart or Config.TorsoPart
+        )
+
+        if succ and target and target.part then
+            local newDir = (target.part.Position - origin).Unit * direction.Magnitude
+            return OriginalNamecall(self, origin, newDir, params)
+        end
+
+        -- No target found or error — pass through unmodified
+        return OriginalNamecall(self, ...)
     end)
 
     setreadonly_fn(mt, true)
     State.RaycastHooked = true
-end
-
-local function unhookRaycast()
-    -- We leave the hook in place but it checks State.SilentAim
-    -- Unhooking metatables mid-game can crash, so we just disable via state
 end
 
 -- ═══════════════════════════════════════════════════════
@@ -1221,7 +1239,7 @@ end
 -- ═══════════════════════════════════════════════════════
 do
     -- Validate character folders exist
-    if not CharactersRoot then
+    if not getCharactersRoot() then
         warn("[BloxStrike] Workspace.Characters folder not found — are you in a match?")
         warn("[BloxStrike] ESP and aim features need an active round with characters spawned")
     end
@@ -1232,8 +1250,9 @@ do
     runAimbot()
     runTriggerbot()
 
-    -- Hook raycast on load (stays dormant until SilentAim toggled on)
-    pcall(hookRaycast)
+    -- DO NOT hook raycast at load — it breaks shooting
+    -- Hook is installed lazily when Silent Aim is first toggled on
+    -- (see the toggle callback in buildAimPage)
 
     print("[BloxStrike] Loaded~ uwu")
     print("[BloxStrike] Toggle GUI: Right Ctrl")
